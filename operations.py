@@ -90,6 +90,28 @@ def timed_action(db, session, day, now):
     return "idle"
 
 
+def checkpointed_run(args, clock=None):
+    """Serialize timed invocations on a private host and preserve committed evidence."""
+    import fcntl
+    from uuid import uuid4
+    from checkpoint import copy_ledger
+
+    source = Path(args.db).resolve(strict=True)
+    if args.action != "timed":
+        raise ValueError("Checkpointed dispatch requires the timed action")
+    folder = Path(args.checkpoint_dir)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with source.with_name(source.name + ".runner.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            run(args, clock)
+        finally:
+            stamp = pd.Timestamp.now(tz="UTC").strftime("%Y%m%dT%H%M%S%fZ")
+            destination = folder / f"{source.stem}-{stamp}-{uuid4().hex}.sqlite"
+            checksum = copy_ledger(source, destination)
+            print(f"Checkpoint {destination.name} sha256={checksum}")
+
+
 def run(args, clock=None):
     if clock is None:
         clock = lambda: pd.Timestamp.now(tz=ZONE)
@@ -162,4 +184,9 @@ if __name__ == "__main__":
     parser.add_argument("--db", default="data/market-forecast-operations.sqlite")
     parser.add_argument("--universe", default="examples/universe.csv")
     parser.add_argument("--start", default="2024-01-01")
-    run(parser.parse_args())
+    parser.add_argument("--checkpoint-dir", help="Private directory for immutable timed-run backups")
+    args = parser.parse_args()
+    if args.checkpoint_dir:
+        checkpointed_run(args)
+    else:
+        run(args)

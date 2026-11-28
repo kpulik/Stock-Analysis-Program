@@ -1,6 +1,7 @@
 from argparse import Namespace
 from contextlib import closing, redirect_stdout
 import io
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -12,7 +13,7 @@ import pandas as pd
 from forecast import examples, fit, predict
 from main import ledger, live, score
 from prospective import report
-from operations import audit, capture, initialize, run, timed_action
+from operations import checkpointed_run, audit, capture, initialize, run, timed_action
 
 
 class OperationsTests(unittest.TestCase):
@@ -169,3 +170,32 @@ class OperationsTests(unittest.TestCase):
             with closing(ledger(args.db)) as db:
                 self.assertEqual(db.execute("SELECT status FROM price_checks").fetchone(), ("error",))
                 self.assertEqual(db.execute("SELECT count(*) FROM forecasts").fetchone(), (0,))
+
+    @unittest.skipUnless(os.name == "posix", "Private POSIX runner")
+    def test_checkpointed_timeout_and_competing_writer(self):
+        import fcntl
+        import sqlite3
+
+        morning = pd.Timestamp("2026-11-27 09:05", tz="America/New_York")
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
+            folder = Path(directory)
+            args = Namespace(action="timed", db=folder / "live.sqlite", universe=folder / "pairs.csv",
+                             start="2024-01-01", checkpoint_dir=folder / "checkpoints")
+            args.universe.write_text("symbol,benchmark\nDAL,IYT\n")
+            with closing(ledger(args.db)) as db:
+                initialize(db)
+            with (folder / "live.sqlite.runner.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with self.assertRaises(BlockingIOError):
+                    checkpointed_run(args, lambda: morning)
+                self.assertEqual(list(args.checkpoint_dir.iterdir()), [])
+            with patch("operations.download", side_effect=TimeoutError):
+                with self.assertRaises(TimeoutError):
+                    checkpointed_run(args, lambda: morning)
+            backups = list(args.checkpoint_dir.glob("*.sqlite"))
+            self.assertEqual(len(backups), 1)
+            with closing(sqlite3.connect(backups[0])) as db:
+                self.assertEqual(db.execute("SELECT action,status,error FROM price_checks").fetchall(),
+                                 [("issue","error","TimeoutError")])
+            checkpointed_run(args, lambda: morning + pd.Timedelta(days=1))
+            self.assertEqual(len(list(args.checkpoint_dir.glob("*.sqlite"))), 2)
